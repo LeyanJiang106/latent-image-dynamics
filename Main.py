@@ -14,10 +14,6 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 
-# ------------------------------------------------------------
-# Utilities
-# ------------------------------------------------------------
-
 
 def set_seed(seed: int = 42) -> None:
     np.random.seed(seed)
@@ -97,10 +93,6 @@ def gaussian_window(window_size: int = 11, sigma: float = 1.5, device: str = "cp
 
 
 def compute_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: int = 11) -> float:
-    """
-    Very standard grayscale SSIM approximation.
-    Input tensors: [B,1,H,W], values in [0,1]
-    """
     device = pred.device
     window = gaussian_window(window_size=window_size, sigma=1.5, device=device)
 
@@ -123,10 +115,6 @@ def compute_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: int = 11
     ssim_map = numerator / (denominator + 1e-8)
     return float(ssim_map.mean().item())
 
-
-# ------------------------------------------------------------
-# Dataset: scan two endpoint images into matching patches
-# ------------------------------------------------------------
 
 
 class PairPatchDataset(Dataset):
@@ -160,10 +148,6 @@ class PairPatchDataset(Dataset):
         return self.patch_pairs[idx]
 
 
-# ------------------------------------------------------------
-# Model blocks
-# ------------------------------------------------------------
-
 
 class ConvBlock(nn.Module):
     def __init__(self, in_ch: int, out_ch: int) -> None:
@@ -180,10 +164,6 @@ class ConvBlock(nn.Module):
 
 
 class SimpleEncoder(nn.Module):
-    """
-    Keep spatial size the same.
-    1-channel image -> 1-channel latent map.
-    """
 
     def __init__(self, in_ch: int = 1, hidden: Sequence[int] = (16, 32, 32, 16), latent_ch: int = 1) -> None:
         super().__init__()
@@ -217,10 +197,6 @@ class SimpleDecoder(nn.Module):
 
 
 class UNetFieldNet(nn.Module):
-    """
-    Input: endpoint image t1 patch [B,1,H,W]
-    Output: flow fields for each step [B, num_steps, 2, H, W]
-    """
 
     def __init__(self, in_ch: int = 1, base: int = 16, num_steps: int = 4) -> None:
         super().__init__()
@@ -269,13 +245,6 @@ class LatentAdvection(nn.Module):
         super().__init__()
 
     def forward(self, z: torch.Tensor, flow: torch.Tensor, dt: float) -> torch.Tensor:
-        """
-        z:    [B, 1, H, W]
-        flow: [B, 2, H, W], where flow[:,0] = dx, flow[:,1] = dy
-
-        We use backward warping:
-            z(x, t+dt) = z(x - w(x,t) * dt, t)
-        """
         B, C, H, W = z.shape
         if C != 1:
             raise ValueError("This prototype expects latent channel = 1.")
@@ -307,10 +276,6 @@ class LatentAdvection(nn.Module):
         )
         return z_next
 
-
-# ------------------------------------------------------------
-# Full pipeline
-# ------------------------------------------------------------
 
 
 class LatentDynamicsModel(nn.Module):
@@ -345,10 +310,6 @@ class LatentDynamicsModel(nn.Module):
         return x_mid
 
 
-# ------------------------------------------------------------
-# Losses
-# ------------------------------------------------------------
-
 
 @dataclass
 class LossWeights:
@@ -370,7 +331,6 @@ def compute_losses(
     # Dynamics loss: endpoint reconstruction
     loss_dynamics = F.mse_loss(x3_pred, x3)
 
-    # AE-style loss: reconstruct x1 from z0 and align latent target at x3
     x1_recon = model.decoder(z0)
     z3_from_x3 = model.encoder(x3)
     z3_evolved = model.evolve_latent(z0, flows, dt=dt, steps=model.num_steps)
@@ -401,12 +361,6 @@ def compute_losses(
         "smooth": float(loss_smooth.item()),
     }
     return total, parts
-
-
-# ------------------------------------------------------------
-# Train / inference helpers
-# ------------------------------------------------------------
-
 
 @dataclass
 class TrainConfig:
@@ -523,11 +477,6 @@ def predict_sequence(model: LatentDynamicsModel, image: np.ndarray, device: str,
         z = model.advect(z, flows[:, step], dt)
         outputs.append(model.decoder(z).squeeze(0).cpu())
     return outputs
-
-
-# ------------------------------------------------------------
-# Main script
-# ------------------------------------------------------------
 
 
 def parse_args() -> argparse.Namespace:
