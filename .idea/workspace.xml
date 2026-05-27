@@ -1,7 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project version="4">
   <component name="ChangeListManager">
-    <list default="true" id="8e647509-ebcc-4554-bde3-e63fb3678b41" name="Changes" comment="Done" />
+    <list default="true" id="8e647509-ebcc-4554-bde3-e63fb3678b41" name="Changes" comment="Done">
+      <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/Main.py" beforeDir="false" afterPath="$PROJECT_DIR$/Main.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/best_model.pt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/metrics.txt" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/pred_t2.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/pred_t3.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/sequence/frame_00.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/sequence/frame_01.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/sequence/frame_02.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/sequence/frame_03.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/outputs/sequence/frame_04.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/t1.png" beforeDir="false" afterPath="$PROJECT_DIR$/t1.png" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/t2.png" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/t3.png" beforeDir="false" afterPath="$PROJECT_DIR$/t3.png" afterDir="false" />
+    </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
@@ -45,7 +60,8 @@
     &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
     &quot;RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252&quot;: &quot;true&quot;,
     &quot;RunOnceActivity.git.unshallow&quot;: &quot;true&quot;,
-    &quot;git-widget-placeholder&quot;: &quot;master&quot;
+    &quot;git-widget-placeholder&quot;: &quot;master&quot;,
+    &quot;last_opened_file_path&quot;: &quot;/Users/Lenovo2/Desktop/PythonProject1&quot;
   }
 }</component>
   <component name="RunManager">
@@ -97,7 +113,15 @@
       <option name="project" value="LOCAL" />
       <updated>1775785088189</updated>
     </task>
-    <option name="localTasksCounter" value="2" />
+    <task id="LOCAL-00002" summary="Done">
+      <option name="closed" value="true" />
+      <created>1775867296518</created>
+      <option name="number" value="00002" />
+      <option name="presentableId" value="LOCAL-00002" />
+      <option name="project" value="LOCAL" />
+      <updated>1775867296518</updated>
+    </task>
+    <option name="localTasksCounter" value="3" />
     <servers />
   </component>
   <component name="VcsManagerConfiguration">

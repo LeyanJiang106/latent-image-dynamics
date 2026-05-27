@@ -1,9 +1,8 @@
 import argparse
-import math
 import os
-from dataclasses import dataclass
+import math
+import random
 from pathlib import Path
-from typing import List, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -11,560 +10,714 @@ from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import Dataset, DataLoader
 
 
+# ============================================================
+# Utility functions
+# ============================================================
 
-def set_seed(seed: int = 42) -> None:
+def set_seed(seed=0):
+    random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
 
-
-def ensure_dir(path: os.PathLike) -> None:
-    Path(path).mkdir(parents=True, exist_ok=True)
-
-
-
-def load_grayscale_image(path: os.PathLike, size: Tuple[int, int]) -> np.ndarray:
+def load_image(path, image_size=None):
     """
-    Load image as grayscale float32 array in [0, 1].
-    size is (width, height) for PIL resize.
+    Load image as grayscale tensor in range [-1, 1].
+    Output shape: [1, H, W]
     """
     img = Image.open(path).convert("L")
-    img = img.resize(size, Image.BILINEAR)
-    arr = np.asarray(img, dtype=np.float32) / 255.0
-    return arr
+
+    if image_size is not None:
+        img = img.resize((image_size, image_size), Image.BILINEAR)
+
+    arr = np.array(img).astype(np.float32) / 255.0
+    arr = arr * 2.0 - 1.0
+
+    tensor = torch.from_numpy(arr).unsqueeze(0)
+    return tensor
 
 
-
-def save_tensor_image(tensor: torch.Tensor, path: os.PathLike) -> None:
+def save_image(tensor, path):
     """
-    Save tensor image of shape [1, H, W] or [H, W] in [0,1].
+    Save tensor image.
+    Accepts shape [1, H, W] or [H, W] or [B, 1, H, W].
+    Tensor is assumed to be in [-1, 1].
     """
-    with torch.no_grad():
-        if tensor.ndim == 3:
-            tensor = tensor.squeeze(0)
-        array = tensor.detach().cpu().clamp(0.0, 1.0).numpy()
-        img = Image.fromarray((array * 255.0).astype(np.uint8))
-        img.save(path)
+    if tensor.dim() == 4:
+        tensor = tensor[0]
+    if tensor.dim() == 3:
+        tensor = tensor[0]
+
+    tensor = tensor.detach().cpu().clamp(-1, 1)
+    arr = ((tensor.numpy() + 1.0) / 2.0 * 255.0).astype(np.uint8)
+
+    Image.fromarray(arr).save(path)
 
 
+def mse_metric(pred, target):
+    return torch.mean((pred - target) ** 2).item()
 
-def image_to_tensor(image: np.ndarray) -> torch.Tensor:
+
+def mae_metric(pred, target):
+    return torch.mean(torch.abs(pred - target)).item()
+
+
+def psnr_metric(pred, target):
     """
-    [H, W] -> [1, H, W]
+    Images are in [-1, 1], so max range is 2.
     """
-    return torch.from_numpy(image).unsqueeze(0)
-
-
-
-def tensor_to_image(tensor: torch.Tensor) -> np.ndarray:
-    """
-    [1, H, W] or [H, W] -> [H, W]
-    """
-    if tensor.ndim == 3:
-        tensor = tensor.squeeze(0)
-    return tensor.detach().cpu().numpy()
-
-
-
-def compute_mse(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    return F.mse_loss(pred, target)
-
-
-
-def compute_psnr(pred: torch.Tensor, target: torch.Tensor, max_val: float = 1.0) -> float:
-    mse = F.mse_loss(pred, target).item()
-    if mse <= 1e-12:
+    mse = torch.mean((pred - target) ** 2).item()
+    if mse == 0:
         return float("inf")
-    return 10.0 * math.log10((max_val ** 2) / mse)
+    return 20.0 * math.log10(2.0 / math.sqrt(mse))
 
 
-
-def gaussian_window(window_size: int = 11, sigma: float = 1.5, device: str = "cpu") -> torch.Tensor:
-    coords = torch.arange(window_size, dtype=torch.float32, device=device) - window_size // 2
-    g = torch.exp(-(coords ** 2) / (2 * sigma ** 2))
-    g = g / g.sum()
-    window_2d = torch.outer(g, g)
-    return window_2d.unsqueeze(0).unsqueeze(0)
-
-
-
-def compute_ssim(pred: torch.Tensor, target: torch.Tensor, window_size: int = 11) -> float:
-    device = pred.device
-    window = gaussian_window(window_size=window_size, sigma=1.5, device=device)
+def simple_ssim(pred, target):
+    """
+    Simple global SSIM approximation.
+    Good enough for validation reporting.
+    """
+    pred = pred.detach().cpu()
+    target = target.detach().cpu()
 
     C1 = 0.01 ** 2
     C2 = 0.03 ** 2
 
-    mu_x = F.conv2d(pred, window, padding=window_size // 2)
-    mu_y = F.conv2d(target, window, padding=window_size // 2)
+    mu_x = pred.mean()
+    mu_y = target.mean()
 
-    mu_x2 = mu_x * mu_x
-    mu_y2 = mu_y * mu_y
-    mu_xy = mu_x * mu_y
+    sigma_x = pred.var()
+    sigma_y = target.var()
+    sigma_xy = ((pred - mu_x) * (target - mu_y)).mean()
 
-    sigma_x2 = F.conv2d(pred * pred, window, padding=window_size // 2) - mu_x2
-    sigma_y2 = F.conv2d(target * target, window, padding=window_size // 2) - mu_y2
-    sigma_xy = F.conv2d(pred * target, window, padding=window_size // 2) - mu_xy
+    numerator = (2 * mu_x * mu_y + C1) * (2 * sigma_xy + C2)
+    denominator = (mu_x ** 2 + mu_y ** 2 + C1) * (sigma_x + sigma_y + C2)
 
-    numerator = (2 * mu_xy + C1) * (2 * sigma_xy + C2)
-    denominator = (mu_x2 + mu_y2 + C1) * (sigma_x2 + sigma_y2 + C2)
-    ssim_map = numerator / (denominator + 1e-8)
-    return float(ssim_map.mean().item())
+    return (numerator / denominator).item()
 
 
+# ============================================================
+# Patch dataset
+# ============================================================
 
 class PairPatchDataset(Dataset):
-    def __init__(
-        self,
-        image_t1: np.ndarray,
-        image_t3: np.ndarray,
-        patch_size: int = 64,
-        stride: int = 16,
-    ) -> None:
+    """
+    Dataset of paired patches from t1 and t3.
+
+    The professor's requirement:
+    - train using t1 and t3
+    - validate the estimated middle state against t2
+
+    So this dataset only uses t1 and t3.
+    """
+
+    def __init__(self, image_t1, image_t3, patch_size=128, stride=32):
         super().__init__()
-        if image_t1.shape != image_t3.shape:
-            raise ValueError("image_t1 and image_t3 must have the same shape")
 
-        self.patch_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        h, w = image_t1.shape
+        self.image_t1 = image_t1
+        self.image_t3 = image_t3
+        self.patch_size = patch_size
+        self.stride = stride
 
-        for top in range(0, h - patch_size + 1, stride):
-            for left in range(0, w - patch_size + 1, stride):
-                p1 = image_t1[top : top + patch_size, left : left + patch_size]
-                p3 = image_t3[top : top + patch_size, left : left + patch_size]
-                self.patch_pairs.append((image_to_tensor(p1), image_to_tensor(p3)))
+        _, H, W = image_t1.shape
 
-        if not self.patch_pairs:
-            raise ValueError("No patches extracted. Check patch_size and stride.")
+        self.coords = []
+        for y in range(0, H - patch_size + 1, stride):
+            for x in range(0, W - patch_size + 1, stride):
+                self.coords.append((y, x))
 
-    def __len__(self) -> int:
-        return len(self.patch_pairs)
+    def __len__(self):
+        return len(self.coords)
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.patch_pairs[idx]
+    def __getitem__(self, index):
+        y, x = self.coords[index]
+        p = self.patch_size
+
+        patch_t1 = self.image_t1[:, y:y+p, x:x+p]
+        patch_t3 = self.image_t3[:, y:y+p, x:x+p]
+
+        return patch_t1, patch_t3
 
 
+# ============================================================
+# Neural network building blocks
+# ============================================================
 
 class ConvBlock(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int) -> None:
+    def __init__(self, in_channels, out_channels, kernel_size=3):
         super().__init__()
-        self.block = nn.Sequential(
-            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1),
+
+        padding = kernel_size // 2
+
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size, padding=padding),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1),
+            nn.Conv2d(out_channels, out_channels, kernel_size, padding=padding),
             nn.LeakyReLU(0.2, inplace=True),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(x)
-
-
-class SimpleEncoder(nn.Module):
-
-    def __init__(self, in_ch: int = 1, hidden: Sequence[int] = (16, 32, 32, 16), latent_ch: int = 1) -> None:
-        super().__init__()
-        layers: List[nn.Module] = []
-        prev = in_ch
-        for h in hidden:
-            layers.append(nn.Conv2d(prev, h, kernel_size=3, padding=1))
-            layers.append(nn.LeakyReLU(0.2, inplace=True))
-            prev = h
-        layers.append(nn.Conv2d(prev, latent_ch, kernel_size=3, padding=1))
-        self.net = nn.Sequential(*layers)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x):
         return self.net(x)
 
 
-class SimpleDecoder(nn.Module):
-    def __init__(self, latent_ch: int = 1, hidden: Sequence[int] = (16, 32, 32, 16), out_ch: int = 1) -> None:
+class EncoderPhi(nn.Module):
+    """
+    phi: image space -> latent space
+
+    This follows the paper's idea of using convolution-only encoding
+    so that spatial correspondence is mostly preserved.
+    """
+
+    def __init__(self, in_channels=1, latent_channels=1):
         super().__init__()
-        layers: List[nn.Module] = []
-        prev = latent_ch
-        for h in hidden:
-            layers.append(nn.Conv2d(prev, h, kernel_size=3, padding=1))
-            layers.append(nn.LeakyReLU(0.2, inplace=True))
-            prev = h
-        layers.append(nn.Conv2d(prev, out_ch, kernel_size=3, padding=1))
-        self.net = nn.Sequential(*layers)
 
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        return torch.sigmoid(self.net(z))
+        self.net = nn.Sequential(
+            nn.Conv2d(in_channels, 32, 3, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(32, 64, 3, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(64, 128, 3, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(128, 64, 3, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(64, 32, 3, padding=1),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            nn.Conv2d(32, latent_channels, 3, padding=1),
+        )
+
+    def forward(self, x):
+        return self.net(x)
 
 
-class UNetFieldNet(nn.Module):
+class UNetSmall(nn.Module):
+    """
+    Small U-Net.
 
-    def __init__(self, in_ch: int = 1, base: int = 16, num_steps: int = 4) -> None:
+    Used for:
+    - psi: latent -> image
+    - eta: image -> advection vector fields
+    """
+
+    def __init__(self, in_channels, out_channels, base_channels=32, kernel_size=3):
         super().__init__()
-        self.num_steps = num_steps
 
-        self.down1 = ConvBlock(in_ch, base)
-        self.pool1 = nn.MaxPool2d(2)
-        self.down2 = ConvBlock(base, base * 2)
-        self.pool2 = nn.MaxPool2d(2)
-        self.bottleneck = ConvBlock(base * 2, base * 4)
+        self.down1 = ConvBlock(in_channels, base_channels, kernel_size)
+        self.down2 = ConvBlock(base_channels, base_channels * 2, kernel_size)
+        self.down3 = ConvBlock(base_channels * 2, base_channels * 4, kernel_size)
 
-        self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
-        self.conv_up2 = ConvBlock(base * 4 + base * 2, base * 2)
+        self.pool = nn.MaxPool2d(2)
 
-        self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
-        self.conv_up1 = ConvBlock(base * 2 + base, base)
+        self.middle = ConvBlock(base_channels * 4, base_channels * 8, kernel_size)
 
-        self.out = nn.Conv2d(base, num_steps * 2, kernel_size=3, padding=1)
+        self.up3 = ConvBlock(base_channels * 8 + base_channels * 4, base_channels * 4, kernel_size)
+        self.up2 = ConvBlock(base_channels * 4 + base_channels * 2, base_channels * 2, kernel_size)
+        self.up1 = ConvBlock(base_channels * 2 + base_channels, base_channels, kernel_size)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.final = nn.Conv2d(base_channels, out_channels, 1)
+
+    def forward(self, x):
         d1 = self.down1(x)
-        d2 = self.down2(self.pool1(d1))
-        b = self.bottleneck(self.pool2(d2))
+        x = self.pool(d1)
 
-        u2 = self.up2(b)
-        u2 = torch.cat([u2, d2], dim=1)
-        u2 = self.conv_up2(u2)
+        d2 = self.down2(x)
+        x = self.pool(d2)
 
-        u1 = self.up1(u2)
-        u1 = torch.cat([u1, d1], dim=1)
-        u1 = self.conv_up1(u1)
+        d3 = self.down3(x)
+        x = self.pool(d3)
 
-        flow = self.out(u1)
-        B, _, H, W = flow.shape
-        flow = flow.view(B, self.num_steps, 2, H, W)
-        return flow
+        x = self.middle(x)
 
+        x = F.interpolate(x, size=d3.shape[-2:], mode="bilinear", align_corners=False)
+        x = torch.cat([x, d3], dim=1)
+        x = self.up3(x)
 
-# ------------------------------------------------------------
-# Advection in latent space using bilinear sampling
-# ------------------------------------------------------------
+        x = F.interpolate(x, size=d2.shape[-2:], mode="bilinear", align_corners=False)
+        x = torch.cat([x, d2], dim=1)
+        x = self.up2(x)
 
+        x = F.interpolate(x, size=d1.shape[-2:], mode="bilinear", align_corners=False)
+        x = torch.cat([x, d1], dim=1)
+        x = self.up1(x)
 
-class LatentAdvection(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-
-    def forward(self, z: torch.Tensor, flow: torch.Tensor, dt: float) -> torch.Tensor:
-        B, C, H, W = z.shape
-        if C != 1:
-            raise ValueError("This prototype expects latent channel = 1.")
-
-        device = z.device
-        dtype = z.dtype
-
-        yy, xx = torch.meshgrid(
-            torch.linspace(-1.0, 1.0, H, device=device, dtype=dtype),
-            torch.linspace(-1.0, 1.0, W, device=device, dtype=dtype),
-            indexing="ij",
-        )
-        base_grid = torch.stack((xx, yy), dim=-1).unsqueeze(0).repeat(B, 1, 1, 1)
-
-        # Normalize flow from pixels to [-1,1] grid units.
-        dx = flow[:, 0, :, :] * (2.0 / max(W - 1, 1))
-        dy = flow[:, 1, :, :] * (2.0 / max(H - 1, 1))
-
-        sample_grid = base_grid.clone()
-        sample_grid[..., 0] = sample_grid[..., 0] - dt * dx
-        sample_grid[..., 1] = sample_grid[..., 1] - dt * dy
-
-        z_next = F.grid_sample(
-            z,
-            sample_grid,
-            mode="bilinear",
-            padding_mode="border",
-            align_corners=True,
-        )
-        return z_next
+        return self.final(x)
 
 
+# ============================================================
+# Latent advection
+# ============================================================
 
-class LatentDynamicsModel(nn.Module):
-    def __init__(self, num_steps: int = 4) -> None:
-        super().__init__()
-        self.num_steps = num_steps
-        self.encoder = SimpleEncoder()
-        self.decoder = SimpleDecoder()
-        self.field_net = UNetFieldNet(num_steps=num_steps)
-        self.advect = LatentAdvection()
+def make_base_grid(batch_size, height, width, device):
+    """
+    Create normalized grid for torch.grid_sample.
 
-    def evolve_latent(self, z0: torch.Tensor, flows: torch.Tensor, dt: float, steps: int | None = None) -> torch.Tensor:
-        if steps is None:
-            steps = self.num_steps
-        z = z0
-        for i in range(steps):
-            z = self.advect(z, flows[:, i], dt)
-        return z
+    Output shape: [B, H, W, 2]
+    Coordinates are in [-1, 1].
+    """
+    ys = torch.linspace(-1.0, 1.0, height, device=device)
+    xs = torch.linspace(-1.0, 1.0, width, device=device)
 
-    def forward(self, x1: torch.Tensor, dt: float, steps: int | None = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        z0 = self.encoder(x1)
-        flows = self.field_net(x1)
-        zT = self.evolve_latent(z0, flows, dt=dt, steps=steps)
-        xT = self.decoder(zT)
-        return xT, z0, flows
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    grid = torch.stack([grid_x, grid_y], dim=-1)
+    grid = grid.unsqueeze(0).repeat(batch_size, 1, 1, 1)
 
-    def predict_midpoint(self, x1: torch.Tensor, dt: float, midpoint_steps: int) -> torch.Tensor:
-        z0 = self.encoder(x1)
-        flows = self.field_net(x1)
-        z_mid = self.evolve_latent(z0, flows, dt=dt, steps=midpoint_steps)
-        x_mid = self.decoder(z_mid)
-        return x_mid
+    return grid
 
 
+def advect_latent(z, field, dt=1.0):
+    """
+    One semi-Lagrangian advection step.
 
-@dataclass
-class LossWeights:
-    lambda_ae: float = 0.2
-    lambda_magnitude: float = 1e-4
-    lambda_smooth: float = 1e-4
+    Paper idea:
+        z(x, t + dt) = z(x - w(x,t) dt, t)
 
+    z shape:     [B, 1, H, W]
+    field shape: [B, 2, H, W]
 
+    field[:, 0] is x-direction velocity
+    field[:, 1] is y-direction velocity
+    """
+    B, C, H, W = z.shape
+    device = z.device
 
-def compute_losses(
-    model: LatentDynamicsModel,
-    x1: torch.Tensor,
-    x3: torch.Tensor,
-    dt: float,
-    weights: LossWeights,
-) -> Tuple[torch.Tensor, dict]:
-    x3_pred, z0, flows = model(x1, dt=dt, steps=model.num_steps)
+    base_grid = make_base_grid(B, H, W, device)
 
-    # Dynamics loss: endpoint reconstruction
-    loss_dynamics = F.mse_loss(x3_pred, x3)
+    # Normalize vector field to grid_sample coordinate scale.
+    # The tanh keeps motion stable.
+    field = torch.tanh(field)
 
-    x1_recon = model.decoder(z0)
-    z3_from_x3 = model.encoder(x3)
-    z3_evolved = model.evolve_latent(z0, flows, dt=dt, steps=model.num_steps)
+    vx = field[:, 0]
+    vy = field[:, 1]
 
-    loss_ae = F.mse_loss(x1_recon, x1) + F.mse_loss(z3_evolved, z3_from_x3)
+    # Convert pixel-like displacement into normalized coordinate displacement.
+    # This scaling is intentionally conservative.
+    dx = vx * dt * (2.0 / max(W - 1, 1))
+    dy = vy * dt * (2.0 / max(H - 1, 1))
 
-    # Magnitude regularization on flow
-    loss_magnitude = (flows ** 2).mean()
+    displacement = torch.stack([dx, dy], dim=-1)
 
-    # Temporal smoothness across steps
-    if model.num_steps > 1:
-        loss_smooth = ((flows[:, 1:] - flows[:, :-1]) ** 2).mean()
-    else:
-        loss_smooth = torch.zeros((), device=x1.device, dtype=x1.dtype)
+    # backward tracing: x - w dt
+    sample_grid = base_grid - displacement
 
-    total = (
-        loss_dynamics
-        + weights.lambda_ae * loss_ae
-        + weights.lambda_magnitude * loss_magnitude
-        + weights.lambda_smooth * loss_smooth
+    z_next = F.grid_sample(
+        z,
+        sample_grid,
+        mode="bilinear",
+        padding_mode="border",
+        align_corners=True,
     )
 
-    parts = {
-        "total": float(total.item()),
-        "dynamics": float(loss_dynamics.item()),
-        "ae": float(loss_ae.item()),
-        "magnitude": float(loss_magnitude.item()),
-        "smooth": float(loss_smooth.item()),
+    return z_next
+
+
+# ============================================================
+# Main model: Phi_t = psi o P_t o (phi, eta)
+# ============================================================
+
+class LatentDynamicsModel(nn.Module):
+    def __init__(self, steps=2):
+        super().__init__()
+
+        self.steps = steps
+
+        self.phi = EncoderPhi(in_channels=1, latent_channels=1)
+
+        self.psi = UNetSmall(
+            in_channels=1,
+            out_channels=1,
+            base_channels=32,
+            kernel_size=3,
+        )
+
+        # eta predicts one 2D vector field for each evolution step.
+        self.eta = UNetSmall(
+            in_channels=1,
+            out_channels=steps * 2,
+            base_channels=32,
+            kernel_size=5,
+        )
+
+    def forward(self, x):
+        """
+        Input:
+            x = image at t1
+
+        Output:
+            decoded_frames: list of decoded images
+                decoded_frames[0] is reconstruction of t1
+                decoded_frames[1] is estimated midpoint if steps=2
+                decoded_frames[2] is estimated final t3 if steps=2
+
+            latent_frames: list of latent variables
+            fields: vector fields of shape [B, steps, 2, H, W]
+        """
+        B, C, H, W = x.shape
+
+        z = self.phi(x)
+
+        raw_fields = self.eta(x)
+        fields = raw_fields.view(B, self.steps, 2, H, W)
+
+        latent_frames = [z]
+        decoded_frames = [self.psi(z)]
+
+        current_z = z
+
+        for step in range(self.steps):
+            current_field = fields[:, step]
+            current_z = advect_latent(current_z, current_field, dt=1.0)
+
+            latent_frames.append(current_z)
+            decoded_frames.append(self.psi(current_z))
+
+        return decoded_frames, latent_frames, fields
+
+
+# ============================================================
+# Loss function
+# ============================================================
+
+def compute_loss(
+    model,
+    x_t1,
+    x_t3,
+    lambda_ae=1.0,
+    lambda_magnitude=0.001,
+    lambda_smooth=0.01,
+):
+    """
+    Loss follows the paper's structure:
+
+    1. dynamics loss:
+       decoded final latent state should match t3
+
+    2. autoencoder / latent consistency loss:
+       t1 should reconstruct itself;
+       evolved final latent should be close to phi(t3)
+
+    3. vector field magnitude regularization
+
+    4. temporal smoothness regularization
+    """
+
+    decoded_frames, latent_frames, fields = model(x_t1)
+
+    x_recon_t1 = decoded_frames[0]
+    x_pred_t3 = decoded_frames[-1]
+
+    z_pred_t3 = latent_frames[-1]
+    z_true_t3 = model.phi(x_t3)
+
+    # Main endpoint loss: train t1 -> t3.
+    loss_dynamics = F.mse_loss(x_pred_t3, x_t3)
+
+    # Autoencoder and latent consistency.
+    loss_ae_image = F.mse_loss(x_recon_t1, x_t1)
+    loss_ae_latent = F.mse_loss(z_pred_t3, z_true_t3.detach())
+    loss_ae = loss_ae_image + loss_ae_latent
+
+    # Keep vector fields from becoming too large.
+    loss_magnitude = torch.mean(fields ** 2)
+
+    # Smoothness across time.
+    if fields.shape[1] > 1:
+        loss_smooth = torch.mean((fields[:, 1:] - fields[:, :-1]) ** 2)
+    else:
+        loss_smooth = torch.tensor(0.0, device=x_t1.device)
+
+    total_loss = (
+        loss_dynamics
+        + lambda_ae * loss_ae
+        + lambda_magnitude * loss_magnitude
+        + lambda_smooth * loss_smooth
+    )
+
+    loss_dict = {
+        "total": total_loss.item(),
+        "dynamics": loss_dynamics.item(),
+        "ae": loss_ae.item(),
+        "magnitude": loss_magnitude.item(),
+        "smooth": loss_smooth.item(),
     }
-    return total, parts
 
-@dataclass
-class TrainConfig:
-    image_size: int = 256
-    patch_size: int = 64
-    stride: int = 16
-    batch_size: int = 16
-    epochs: int = 50
-    learning_rate: float = 1e-3
-    num_steps: int = 4
-    dt: float = 1.0
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    seed: int = 42
-    lambda_ae: float = 0.2
-    lambda_magnitude: float = 1e-4
-    lambda_smooth: float = 1e-4
+    return total_loss, loss_dict
 
 
+# ============================================================
+# Full-image inference by patch stitching
+# ============================================================
 
-def train_model(
-    image_t1: np.ndarray,
-    image_t3: np.ndarray,
-    config: TrainConfig,
-    save_dir: os.PathLike,
-) -> LatentDynamicsModel:
-    set_seed(config.seed)
-    ensure_dir(save_dir)
+@torch.no_grad()
+def predict_full_image(model, image_t1, patch_size=128, stride=64, device="cpu"):
+    """
+    Predict full sequence by running model on patches and averaging overlaps.
+
+    Returns:
+        frames: list of tensors [1, H, W]
+    """
+    model.eval()
+
+    image_t1 = image_t1.to(device)
+    _, H, W = image_t1.shape
+
+    steps = model.steps
+    num_frames = steps + 1
+
+    outputs = [
+        torch.zeros(1, H, W, device=device)
+        for _ in range(num_frames)
+    ]
+
+    counts = [
+        torch.zeros(1, H, W, device=device)
+        for _ in range(num_frames)
+    ]
+
+    coords = []
+    for y in range(0, H - patch_size + 1, stride):
+        for x in range(0, W - patch_size + 1, stride):
+            coords.append((y, x))
+
+    # Ensure last row and last column are covered.
+    ys = list(range(0, H - patch_size + 1, stride))
+    xs = list(range(0, W - patch_size + 1, stride))
+
+    if ys[-1] != H - patch_size:
+        ys.append(H - patch_size)
+    if xs[-1] != W - patch_size:
+        xs.append(W - patch_size)
+
+    coords = [(y, x) for y in ys for x in xs]
+
+    for y, x in coords:
+        patch = image_t1[:, y:y+patch_size, x:x+patch_size].unsqueeze(0)
+
+        decoded_frames, _, _ = model(patch)
+
+        for k, frame in enumerate(decoded_frames):
+            frame = frame.squeeze(0)
+            outputs[k][:, y:y+patch_size, x:x+patch_size] += frame
+            counts[k][:, y:y+patch_size, x:x+patch_size] += 1.0
+
+    frames = []
+    for k in range(num_frames):
+        frames.append(outputs[k] / counts[k].clamp_min(1.0))
+
+    return frames
+
+
+# ============================================================
+# Training
+# ============================================================
+
+def train(args):
+    set_seed(args.seed)
+
+    os.makedirs(args.out, exist_ok=True)
+
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
+    print(f"Using device: {device}")
+
+    print("Loading images...")
+    image_t1 = load_image(args.t1, image_size=args.image_size)
+    image_t2 = load_image(args.t2, image_size=args.image_size)
+    image_t3 = load_image(args.t3, image_size=args.image_size)
+
+    print(f"Image shape: {image_t1.shape}")
 
     dataset = PairPatchDataset(
         image_t1=image_t1,
         image_t3=image_t3,
-        patch_size=config.patch_size,
-        stride=config.stride,
-    )
-    loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, num_workers=0)
-
-    model = LatentDynamicsModel(num_steps=config.num_steps).to(config.device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate)
-    weights = LossWeights(
-        lambda_ae=config.lambda_ae,
-        lambda_magnitude=config.lambda_magnitude,
-        lambda_smooth=config.lambda_smooth,
+        patch_size=args.patch_size,
+        stride=args.stride,
     )
 
-    best_loss = float("inf")
-    best_path = Path(save_dir) / "best_model.pt"
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=0,
+        drop_last=True,
+    )
 
-    for epoch in range(1, config.epochs + 1):
+    print(f"Number of training patches: {len(dataset)}")
+
+    model = LatentDynamicsModel(steps=args.steps).to(device)
+
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=args.lr,
+        betas=(0.9, 0.999),
+    )
+
+    log_path = os.path.join(args.out, "training_log.txt")
+
+    print("Start training...")
+    with open(log_path, "w") as f:
+        f.write("epoch,total,dynamics,ae,magnitude,smooth\n")
+
+    for epoch in range(1, args.epochs + 1):
         model.train()
-        running = {"total": 0.0, "dynamics": 0.0, "ae": 0.0, "magnitude": 0.0, "smooth": 0.0}
-        num_batches = 0
 
-        for x1, x3 in loader:
-            x1 = x1.to(config.device)
-            x3 = x3.to(config.device)
+        epoch_losses = {
+            "total": 0.0,
+            "dynamics": 0.0,
+            "ae": 0.0,
+            "magnitude": 0.0,
+            "smooth": 0.0,
+        }
+
+        for x_t1, x_t3 in loader:
+            x_t1 = x_t1.to(device)
+            x_t3 = x_t3.to(device)
 
             optimizer.zero_grad()
-            total_loss, parts = compute_losses(model, x1, x3, dt=config.dt, weights=weights)
-            total_loss.backward()
+
+            loss, loss_dict = compute_loss(
+                model,
+                x_t1,
+                x_t3,
+                lambda_ae=args.lambda_ae,
+                lambda_magnitude=args.lambda_magnitude,
+                lambda_smooth=args.lambda_smooth,
+            )
+
+            loss.backward()
             optimizer.step()
 
-            for key in running:
-                running[key] += parts[key]
-            num_batches += 1
+            for key in epoch_losses:
+                epoch_losses[key] += loss_dict[key]
 
-        for key in running:
-            running[key] /= max(num_batches, 1)
+        for key in epoch_losses:
+            epoch_losses[key] /= len(loader)
 
-        print(
-            f"Epoch {epoch:03d} | "
-            f"total={running['total']:.6f} "
-            f"dyn={running['dynamics']:.6f} "
-            f"ae={running['ae']:.6f} "
-            f"mag={running['magnitude']:.6f} "
-            f"smooth={running['smooth']:.6f}"
-        )
+        if epoch % args.print_every == 0 or epoch == 1:
+            print(
+                f"Epoch {epoch:04d} | "
+                f"total={epoch_losses['total']:.6f} | "
+                f"dyn={epoch_losses['dynamics']:.6f} | "
+                f"ae={epoch_losses['ae']:.6f} | "
+                f"mag={epoch_losses['magnitude']:.6f} | "
+                f"smooth={epoch_losses['smooth']:.6f}"
+            )
 
-        if running["total"] < best_loss:
-            best_loss = running["total"]
-            torch.save(model.state_dict(), best_path)
+        with open(log_path, "a") as f:
+            f.write(
+                f"{epoch},"
+                f"{epoch_losses['total']},"
+                f"{epoch_losses['dynamics']},"
+                f"{epoch_losses['ae']},"
+                f"{epoch_losses['magnitude']},"
+                f"{epoch_losses['smooth']}\n"
+            )
 
-    print(f"Best model saved to: {best_path}")
-    model.load_state_dict(torch.load(best_path, map_location=config.device))
-    return model
+    print("Training finished.")
+
+    checkpoint_path = os.path.join(args.out, "checkpoint.pt")
+    torch.save(model.state_dict(), checkpoint_path)
+    print(f"Saved checkpoint to {checkpoint_path}")
+
+    print("Running full-image inference...")
+
+    frames = predict_full_image(
+        model=model,
+        image_t1=image_t1,
+        patch_size=args.patch_size,
+        stride=args.infer_stride,
+        device=device,
+    )
+
+    for i, frame in enumerate(frames):
+        save_image(frame, os.path.join(args.out, f"frame_{i:02d}.png"))
+
+    # If steps=2:
+    # frame_00 = t1 reconstruction
+    # frame_01 = predicted t2 / midpoint
+    # frame_02 = predicted t3
+    midpoint_index = args.steps // 2
+
+    predicted_midpoint = frames[midpoint_index].cpu()
+    predicted_final = frames[-1].cpu()
+
+    save_image(predicted_midpoint, os.path.join(args.out, "prediction_midpoint.png"))
+    save_image(predicted_final, os.path.join(args.out, "prediction_final.png"))
+    save_image(image_t2, os.path.join(args.out, "ground_truth_t2.png"))
+    save_image(image_t3, os.path.join(args.out, "ground_truth_t3.png"))
+
+    print("Computing validation metrics...")
+
+    metrics = {}
+
+    metrics["midpoint_mse_vs_t2"] = mse_metric(predicted_midpoint, image_t2)
+    metrics["midpoint_mae_vs_t2"] = mae_metric(predicted_midpoint, image_t2)
+    metrics["midpoint_psnr_vs_t2"] = psnr_metric(predicted_midpoint, image_t2)
+    metrics["midpoint_ssim_vs_t2"] = simple_ssim(predicted_midpoint, image_t2)
+
+    metrics["final_mse_vs_t3"] = mse_metric(predicted_final, image_t3)
+    metrics["final_mae_vs_t3"] = mae_metric(predicted_final, image_t3)
+    metrics["final_psnr_vs_t3"] = psnr_metric(predicted_final, image_t3)
+    metrics["final_ssim_vs_t3"] = simple_ssim(predicted_final, image_t3)
+
+    metrics_path = os.path.join(args.out, "metrics.txt")
+    with open(metrics_path, "w") as f:
+        for key, value in metrics.items():
+            f.write(f"{key}: {value}\n")
+
+    print("Metrics:")
+    for key, value in metrics.items():
+        print(f"{key}: {value}")
+
+    print(f"Saved outputs to: {args.out}")
 
 
-@torch.no_grad()
-def predict_full_image(model: LatentDynamicsModel, image: np.ndarray, device: str, dt: float, steps: int) -> torch.Tensor:
-    model.eval()
-    x = image_to_tensor(image).unsqueeze(0).to(device)  # [1,1,H,W]
-    pred, _, _ = model(x, dt=dt, steps=steps)
-    return pred.squeeze(0).cpu()
+# ============================================================
+# Argument parser
+# ============================================================
 
+def parse_args():
+    parser = argparse.ArgumentParser()
 
-@torch.no_grad()
-def predict_mid_image(model: LatentDynamicsModel, image: np.ndarray, device: str, dt: float, midpoint_steps: int) -> torch.Tensor:
-    model.eval()
-    x = image_to_tensor(image).unsqueeze(0).to(device)
-    pred_mid = model.predict_midpoint(x, dt=dt, midpoint_steps=midpoint_steps)
-    return pred_mid.squeeze(0).cpu()
+    parser.add_argument("--t1", type=str, required=True, help="Path to first image.")
+    parser.add_argument("--t2", type=str, required=True, help="Path to middle validation image.")
+    parser.add_argument("--t3", type=str, required=True, help="Path to final image.")
 
+    parser.add_argument("--out", type=str, default="outputs", help="Output folder.")
 
-@torch.no_grad()
-def predict_sequence(model: LatentDynamicsModel, image: np.ndarray, device: str, dt: float) -> List[torch.Tensor]:
-    model.eval()
-    x = image_to_tensor(image).unsqueeze(0).to(device)
-    z0 = model.encoder(x)
-    flows = model.field_net(x)
+    parser.add_argument("--image-size", type=int, default=256,
+                        help="Resize images to this square size. Use 256 for quick testing.")
 
-    outputs: List[torch.Tensor] = []
-    z = z0
-    outputs.append(model.decoder(z).squeeze(0).cpu())
-    for step in range(model.num_steps):
-        z = model.advect(z, flows[:, step], dt)
-        outputs.append(model.decoder(z).squeeze(0).cpu())
-    return outputs
+    parser.add_argument("--patch-size", type=int, default=128)
+    parser.add_argument("--stride", type=int, default=32)
+    parser.add_argument("--infer-stride", type=int, default=64)
 
+    parser.add_argument("--steps", type=int, default=2,
+                        help="Number of latent evolution steps. Use 2 for t1 -> t2 -> t3.")
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Simplified latent image dynamics prototype")
-    parser.add_argument("--t1", type=str, required=True, help="Path to image at time t1")
-    parser.add_argument("--t2", type=str, required=True, help="Path to image at time t2 (validation)")
-    parser.add_argument("--t3", type=str, required=True, help="Path to image at time t3")
-    parser.add_argument("--output_dir", type=str, default="outputs")
+    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--batch-size", type=int, default=8)
 
-    parser.add_argument("--image_size", type=int, default=256)
-    parser.add_argument("--patch_size", type=int, default=64)
-    parser.add_argument("--stride", type=int, default=16)
-    parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--learning_rate", type=float, default=1e-3)
-    parser.add_argument("--num_steps", type=int, default=4)
-    parser.add_argument("--dt", type=float, default=1.0)
+    parser.add_argument("--lr", type=float, default=1e-4)
 
-    parser.add_argument("--lambda_ae", type=float, default=0.2)
-    parser.add_argument("--lambda_magnitude", type=float, default=1e-4)
-    parser.add_argument("--lambda_smooth", type=float, default=1e-4)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--lambda-ae", type=float, default=1.0)
+    parser.add_argument("--lambda-magnitude", type=float, default=0.001)
+    parser.add_argument("--lambda-smooth", type=float, default=0.01)
+
+    parser.add_argument("--print-every", type=int, default=10)
+    parser.add_argument("--seed", type=int, default=0)
+
+    parser.add_argument("--cpu", action="store_true", help="Force CPU training.")
+
     return parser.parse_args()
 
 
-
-def main() -> None:
-    args = parse_args()
-    config = TrainConfig(
-        image_size=args.image_size,
-        patch_size=args.patch_size,
-        stride=args.stride,
-        batch_size=args.batch_size,
-        epochs=args.epochs,
-        learning_rate=args.learning_rate,
-        num_steps=args.num_steps,
-        dt=args.dt,
-        seed=args.seed,
-        lambda_ae=args.lambda_ae,
-        lambda_magnitude=args.lambda_magnitude,
-        lambda_smooth=args.lambda_smooth,
-    )
-
-    ensure_dir(args.output_dir)
-
-    size = (config.image_size, config.image_size)
-    image_t1 = load_grayscale_image(args.t1, size=size)
-    image_t2 = load_grayscale_image(args.t2, size=size)
-    image_t3 = load_grayscale_image(args.t3, size=size)
-
-    print("Training on (t1, t3) patches...")
-    model = train_model(image_t1, image_t3, config=config, save_dir=args.output_dir)
-
-    print("Predicting full endpoint t3 from t1...")
-    pred_t3 = predict_full_image(model, image_t1, device=config.device, dt=config.dt, steps=config.num_steps)
-    save_tensor_image(pred_t3, Path(args.output_dir) / "pred_t3.png")
-
-    midpoint_steps = max(1, config.num_steps // 2)
-    print(f"Predicting midpoint t2 using {midpoint_steps} evolution steps...")
-    pred_t2 = predict_mid_image(model, image_t1, device=config.device, dt=config.dt, midpoint_steps=midpoint_steps)
-    save_tensor_image(pred_t2, Path(args.output_dir) / "pred_t2.png")
-
-    target_t2 = image_to_tensor(image_t2).unsqueeze(0)
-    pred_t2_b = pred_t2.unsqueeze(0)
-
-    mse_t2 = compute_mse(pred_t2_b, target_t2).item()
-    psnr_t2 = compute_psnr(pred_t2_b, target_t2)
-    ssim_t2 = compute_ssim(pred_t2_b, target_t2)
-
-    print("Validation against true t2:")
-    print(f"  MSE :  {mse_t2:.6f}")
-    print(f"  PSNR:  {psnr_t2:.4f}")
-    print(f"  SSIM:  {ssim_t2:.4f}")
-
-    with open(Path(args.output_dir) / "metrics.txt", "w", encoding="utf-8") as f:
-        f.write(f"MSE={mse_t2:.8f}\n")
-        f.write(f"PSNR={psnr_t2:.8f}\n")
-        f.write(f"SSIM={ssim_t2:.8f}\n")
-
-    print("Saving whole decoded evolution sequence...")
-    seq = predict_sequence(model, image_t1, device=config.device, dt=config.dt)
-    seq_dir = Path(args.output_dir) / "sequence"
-    ensure_dir(seq_dir)
-    for i, frame in enumerate(seq):
-        save_tensor_image(frame, seq_dir / f"frame_{i:02d}.png")
-
-    print(f"Done. Outputs are in: {args.output_dir}")
-
-
 if __name__ == "__main__":
-    main()
+    args = parse_args()
+    train(args)
